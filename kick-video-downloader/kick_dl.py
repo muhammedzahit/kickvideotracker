@@ -192,7 +192,10 @@ def playlist_duration(url: str) -> float:
 def resolve_m3u8(url: str) -> Media:
     """Tarayıcıdan kopyalanmış doğrudan .m3u8 adresi."""
     path = urllib.parse.urlparse(url).path
-    ident = hashlib.sha1(path.encode()).hexdigest()[:8]   # sorgu (token) değişse de aynı kalsın
+    # Kick'in yeni adreslerinde VOD uuid'si yolda geçiyor (…/kick-vod/<uuid>/…); oturum
+    # kısmı her seferinde değiştiği için dosya adını uuid'den türetelim.
+    m = re.search(UUID_RE, path, re.I)
+    ident = m.group(0)[:8].lower() if m else hashlib.sha1(path.encode()).hexdigest()[:8]
     m = re.search(r"/(20\d\d)/(\d\d)/(\d\d)/", path)  # IVS kayıt yolları tarih içerir
     date = "-".join(m.groups()) if m else time.strftime("%Y-%m-%d")
     try:
@@ -300,6 +303,38 @@ def pick(vs: list[Variant], quality: str) -> Variant:
 # --------------------------------------------------------------------------- #
 # Yardımcılar
 # --------------------------------------------------------------------------- #
+_HLS_OPTS: list[str] | None = None
+
+
+def hls_input_opts() -> list[str]:
+    """Kurulu ffmpeg'in HLS demuxer'ına göre eklenecek giriş seçenekleri.
+
+    Yeni ffmpeg sürümleri, adresi tanıdık bir uzantıyla (.ts, .mp4…) bitmeyen HLS
+    parçalarını reddediyor ("is not in allowed_segment_extensions"). Kick'in yeni VOD
+    parçaları ise uzantısız (…/segment/…/0/0). Eski sürümlerde bu seçenekler yok ve
+    bilinmeyen seçenek ffmpeg'i durdurur; bu yüzden önce destekleniyor mu bakıyoruz.
+    """
+    global _HLS_OPTS
+    if _HLS_OPTS is None:
+        try:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-h", "demuxer=hls"],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=20)
+            help_text = r.stdout + r.stderr
+        except (OSError, subprocess.SubprocessError):
+            help_text = ""
+        _HLS_OPTS = hls_opts_from_help(help_text)
+    return list(_HLS_OPTS)
+
+
+def hls_opts_from_help(help_text: str) -> list[str]:
+    if re.search(r"^\s*-extension_picky\b", help_text, re.M):
+        return ["-extension_picky", "0"]            # kontrolü tamamen kapatır
+    if re.search(r"^\s*-allowed_segment_extensions\b", help_text, re.M):
+        return ["-allowed_segment_extensions", "ALL"]
+    return []                                       # eski ffmpeg: kontrol zaten yok
+
+
 def ffmpeg_hint() -> str:
     if IS_WIN:
         return "winget install Gyan.FFmpeg  (kurduktan sonra terminali kapatıp yeniden açın)"
@@ -390,6 +425,8 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "10"]
     if start:
         cmd += ["-ss", str(start)]
+    if ".m3u8" in urllib.parse.urlparse(v.url).path.lower():
+        cmd += hls_input_opts()
     cmd += ["-i", v.url]
     if end is not None:
         cmd += ["-t", str(end - (start or 0))]
@@ -472,7 +509,12 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
             os.remove(part)
         raise SystemExit("İptal edildi.")
     if proc.returncode != 0 and not (interrupted and live):
-        raise SystemExit(f"✗ ffmpeg hata verdi ({proc.returncode}):\n{err.strip()[-1500:]}")
+        hint = ""
+        if "allowed_segment_extensions" in err or "mismatches allowed extensions" in err:
+            hint = ("\n\nKurulu ffmpeg sürümü uzantısız HLS parçalarını açmayı reddediyor. "
+                    "ffmpeg'i güncelleyin" + (" (winget upgrade Gyan.FFmpeg)" if IS_WIN else "")
+                    + " ve tekrar deneyin.")
+        raise SystemExit(f"✗ ffmpeg hata verdi ({proc.returncode}):\n{err.strip()[-1500:]}{hint}")
 
     if os.path.exists(part):
         os.replace(part, path)
