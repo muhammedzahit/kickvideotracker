@@ -18,7 +18,9 @@ Gereksinimler: Python 3.8+, ffmpeg (PATH'te). Ek Python paketi gerekmez.
 from __future__ import annotations
 
 import argparse
+import bisect
 import collections
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -34,7 +36,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-__version__ = "1.3"
+__version__ = "1.4"
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
@@ -192,12 +194,71 @@ def playlist_duration(url: str) -> float:
     return sum(float(x) for x in re.findall(r"#EXTINF:\s*([\d.]+)", text))
 
 
-def media_segments(url: str) -> list[float]:
-    """Medya listesindeki parçaların süreleri (master liste verilirse boş döner)."""
+@dataclass
+class Segment:
+    url: str
+    dur: float
+
+
+def media_playlist(url: str) -> tuple[list[Segment], bool]:
+    """Medya listesindeki parçalar ve bunları kendimiz indirip indiremeyeceğimiz.
+
+    Düz .ts parçalı, bitmiş (#EXT-X-ENDLIST) listeleri kendimiz indiriyoruz. Şifreli,
+    fMP4 (#EXT-X-MAP) ya da byte-range kullanan listeleri ffmpeg'in HLS okuyucusuna
+    bırakıyoruz.
+    """
     text = http_get(url, accept="*/*").decode("utf-8", "replace")
     if "#EXT-X-STREAM-INF" in text:
-        return []
-    return [float(x) for x in re.findall(r"#EXTINF:\s*([\d.]+)", text)]
+        return [], False
+    segs: list[Segment] = []
+    ok = "#EXT-X-ENDLIST" in text
+    dur = 0.0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            m = re.match(r"#EXTINF:\s*([\d.]+)", line)
+            dur = float(m.group(1)) if m else 0.0
+        elif line.startswith("#EXT-X-KEY"):
+            if "METHOD=NONE" not in line:
+                ok = False
+        elif line.startswith(("#EXT-X-MAP", "#EXT-X-BYTERANGE")):
+            ok = False
+        elif not line.startswith("#"):
+            segs.append(Segment(urllib.parse.urljoin(url, line), dur))
+            dur = 0.0
+    return segs, ok and bool(segs)
+
+
+class Cancelled(Exception):
+    pass
+
+
+def fetch_segment(url: str, stop: threading.Event, tries: int = 6) -> bytes:
+    """Bir parçayı indirir; geçici hatalarda artan beklemeyle tekrar dener."""
+    delay, last = 1.0, None
+    for attempt in range(tries):
+        if stop.is_set():
+            raise Cancelled()
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA, "Accept": "*/*", "Referer": "https://kick.com/"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code in (401, 403, 404, 410) and attempt >= 2:
+                break
+        except OSError as e:            # URLError, zaman aşımı, bağlantı koptu…
+            last = e
+        if stop.wait(delay):
+            raise Cancelled()
+        delay = min(delay * 2, 15)
+    hint = ""
+    if isinstance(last, urllib.error.HTTPError) and last.code in (401, 403, 410):
+        hint = "\n  Bağlantının süresi dolmuş olabilir; .m3u8 adresini tarayıcıdan yeniden kopyalayın."
+    raise SystemExit(f"Parça indirilemedi: {url}\n  {last}{hint}")
 
 
 class SegmentProgress:
@@ -452,12 +513,21 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
         return path
 
     # Seçilen kalitenin parça listesi: hem toplam süre hem parça sayarak ilerleme için
-    seg_durs: list[float] = []
+    segs: list[Segment] = []
+    pipe_ok = False
     if not live and ".m3u8" in urllib.parse.urlparse(v.url).path.lower():
         try:
-            seg_durs = media_segments(v.url)
+            segs, pipe_ok = media_playlist(v.url)
         except SystemExit:
-            seg_durs = []
+            segs = []
+    seg_durs = [x.dur for x in segs]
+
+    print(f"→ {media.kind.upper()} | {media.channel} | {media.title[:70]}")
+    print(f"  Kalite: {v.name}  →  {path}")
+
+    if pipe_ok:
+        return _download_pipe(segs, path, start, end, audio_only, on_progress, cancel)
+
     full = media.duration or sum(seg_durs)
     total = full
     if start is not None or end is not None:
@@ -466,9 +536,6 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
         total = max(e - s, 0) if e else 0
     # -ss ile ortadan başlanınca hangi parçadan başladığını bilemeyiz; o durumda sayma
     seg = SegmentProgress(seg_durs) if seg_durs and not start else None
-
-    print(f"→ {media.kind.upper()} | {media.channel} | {media.title[:70]}")
-    print(f"  Kalite: {v.name}  →  {path}")
 
     # "info" seviyesi: ffmpeg her parçayı açarken log yazsın (ilerleme için).
     # "level+" her satıra [error]/[info] etiketi ekler; hataları buradan ayıklıyoruz.
@@ -619,6 +686,160 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
     if live:
         print("  İpucu: MP4'e çevirmek için:  ffmpeg -i "
               f"\"{path}\" -c copy \"{os.path.splitext(path)[0]}.mp4\"")
+    return path
+
+
+def _download_pipe(segs: list[Segment], path: str, start: float | None,
+                   end: float | None, audio_only: bool, on_progress, cancel,
+                   workers: int = 4, window: int = 8) -> str:
+    """VOD'u parça parça kendimiz indirir, ffmpeg'e stdin'den verir (o sadece MP4'e çevirir).
+
+    Neden: ffmpeg'in HLS okuyucusu -ss ile ileri sarınca MPEG-TS zaman damgasının
+    ~26,5 saatte bir başa sarmasını hesaba katmıyor; uzun VOD'larda hedefi hiç bulamayıp
+    tüm videoyu boşuna okuyor. Burada başlangıç parçasını listeden biz seçiyoruz.
+    """
+    starts = [0.0]
+    for x in segs:
+        starts.append(starts[-1] + x.dur)
+    full = starts[-1]
+    s = max(start or 0.0, 0.0)
+    e = min(end, full) if end is not None else full
+    if s >= full:
+        raise SystemExit(f"Başlangıç zamanı videonun süresinden ({fmt_time(full)}) büyük.")
+    i0 = max(bisect.bisect_right(starts, s) - 1, 0)          # s'yi içeren parça
+    i1 = max(bisect.bisect_left(starts, e) - 1, i0)          # e'den önce başlayan son parça
+    sel = segs[i0:i1 + 1]
+    offset = s - starts[i0]                                  # ilk parçanın içinden kesilecek
+    total = e - s
+    trimmed = start is not None or end is not None
+
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0"]
+    if offset > 0.05:
+        cmd += ["-ss", f"{offset:.3f}"]
+    if trimmed:
+        cmd += ["-t", f"{total:.3f}"]
+    if audio_only:
+        cmd += ["-vn", "-c:a", "copy"]
+    else:
+        cmd += ["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy"]
+    cmd += ["-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"]
+    root, dot_ext = os.path.splitext(path)
+    part = f"{root}.part{dot_ext}"
+    cmd += ["-y", part]
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE)
+    err_buf: list[bytes] = []
+    err_thread = threading.Thread(target=lambda: err_buf.append(proc.stderr.read()),
+                                  daemon=True)
+    err_thread.start()
+
+    stop = threading.Event()
+    st = {"bytes": 0, "fed": 0.0, "rate": 0.0, "sample": (time.time(), 0), "stop": False}
+    lock = threading.Lock()
+
+    def report(final: bool = False) -> None:
+        with lock:
+            if st["stop"]:
+                return
+            now = time.time()
+            t0, b0 = st["sample"]
+            if now - t0 >= 1.0:
+                st["rate"] = max(0.0, (st["bytes"] - b0) / (now - t0))
+                st["sample"] = (now, st["bytes"])
+            done = min(max(st["fed"] - offset, 0.0), total)
+            if final:
+                done, st["stop"] = total, True
+            speed = f"{st['rate'] / 1048576:.1f} MB/s" if st["rate"] else ""
+            if on_progress:
+                on_progress(done, total, speed, st["bytes"])
+            else:
+                sys.stdout.write(progress_bar(done, total, speed, st["bytes"]))
+                sys.stdout.flush()
+
+    def ticker() -> None:
+        while not stop.is_set() and proc.poll() is None:
+            report()
+            stop.wait(1)
+
+    threading.Thread(target=ticker, daemon=True).start()
+
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    pending: collections.deque = collections.deque()
+    it = iter(sel)
+
+    def submit_next() -> None:
+        x = next(it, None)
+        if x is not None:
+            pending.append((x, ex.submit(fetch_segment, x.url, stop)))
+
+    def abort() -> None:
+        stop.set()
+        for _, f in pending:
+            f.cancel()
+        ex.shutdown(wait=False)
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+
+    try:
+        for _ in range(window):
+            submit_next()
+        while pending:
+            x, fut = pending.popleft()
+            while True:                      # iptali yarım saniyede bir kontrol et
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                try:
+                    data = fut.result(timeout=0.5)
+                    break
+                except concurrent.futures.TimeoutError:
+                    continue
+            submit_next()
+            try:
+                proc.stdin.write(data)
+            except OSError:                  # ffmpeg kapandı (-t doldu ya da hata verdi)
+                break
+            st["bytes"] += len(data)
+            st["fed"] += x.dur
+            report()
+        stop.set()
+        ex.shutdown(wait=False)
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.wait()
+    except (Cancelled, KeyboardInterrupt):
+        abort()
+        if not on_progress:
+            print()
+        raise SystemExit("İptal edildi.") from None
+    except BaseException:
+        abort()
+        if not on_progress:
+            print()
+        raise
+
+    err_thread.join(timeout=5)
+    err = b"".join(err_buf).decode("utf-8", "replace").strip()
+    if proc.returncode != 0:
+        if not on_progress:
+            print()
+        if os.path.exists(part):
+            os.remove(part)
+        raise SystemExit(f"✗ ffmpeg hata verdi ({proc.returncode}):\n{err[-1500:]}")
+    report(final=True)
+    if not on_progress:
+        print()
+    os.replace(part, path)
+    size = os.path.getsize(path) / 1024 / 1024 if os.path.exists(path) else 0
+    print(f"✓ Bitti: {path}  ({size:.1f} MB)")
     return path
 
 
