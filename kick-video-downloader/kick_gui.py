@@ -188,7 +188,8 @@ def api_channel(body: dict) -> dict:
 def api_download(body: dict) -> dict:
     outdir = os.path.expanduser((body.get("outdir") or "").strip()) or default_outdir()
     if not os.path.isabs(outdir):
-        raise SystemExit("Kayıt klasörü tam yol olmalı (ör. /home/kullanici/Videos/Kick).")
+        ex = r"C:\Users\kullanici\Videos\Kick" if k.IS_WIN else "/home/kullanici/Videos/Kick"
+        raise SystemExit(f"Kayıt klasörü tam yol olmalı (ör. {ex}).")
     start, end = k.parse_time(body.get("start")), k.parse_time(body.get("end"))
     if start is not None and end is not None and end <= start:
         raise SystemExit("Bitiş zamanı başlangıçtan büyük olmalı.")
@@ -255,7 +256,8 @@ def api_open(body: dict) -> dict:
 
 
 def api_config(_: dict) -> dict:
-    return {"outdir": default_outdir(), "ffmpeg": bool(shutil.which("ffmpeg"))}
+    return {"outdir": default_outdir(), "ffmpeg": bool(shutil.which("ffmpeg")),
+            "ffmpeg_hint": k.ffmpeg_hint()}
 
 
 ROUTES = {
@@ -435,7 +437,7 @@ aside .head b{font-size:15px}
       </select>
     </div>
   </header>
-  <div id="ffbanner" class="banner" hidden>ffmpeg bulunamadı — indirme yapılamaz. Kurmak için: <code>sudo dnf install ffmpeg</code></div>
+  <div id="ffbanner" class="banner" hidden>ffmpeg bulunamadı — indirme yapılamaz. Kurmak için: <code id="ffhint">sudo dnf install ffmpeg</code></div>
 
   <main class="card">
     <div class="tabs" role="tablist">
@@ -445,10 +447,10 @@ aside .head b{font-size:15px}
 
     <section class="pane" id="tab-link">
       <form class="row" id="linkForm">
-        <input type="text" id="url" placeholder="kick.com/kanal/videos/…  ·  /clips/clip_…  ·  kanal adı (canlı)" spellcheck="false" autocomplete="off">
+        <input type="text" id="url" placeholder="kick.com/kanal/videos/…  ·  /clips/clip_…  ·  …/master.m3u8  ·  kanal adı (canlı)" spellcheck="false" autocomplete="off">
         <button class="btn primary" id="fetchBtn">Getir</button>
       </form>
-      <div class="hint">VOD, klip ya da canlı yayındaki kanalın adresini yapıştırın.</div>
+      <div class="hint">VOD, klip ya da canlı yayındaki kanalın adresini yapıştırın. VOD linki çalışmazsa tarayıcıdan kopyaladığınız <code>.m3u8</code> adresini de yapıştırabilirsiniz.</div>
       <div id="linkErr" class="err" hidden></div>
       <div id="infoBox"></div>
     </section>
@@ -528,6 +530,7 @@ defq.addEventListener("change", () => localStorage.defq = defq.value);
 call("/api/config").then(c => {
   if (!outdir.value) outdir.value = c.outdir;
   $("#ffbanner").hidden = c.ffmpeg;
+  if (c.ffmpeg_hint) $("#ffhint").textContent = c.ffmpeg_hint;
 });
 $("#openOut").onclick = () => call("/api/open", {outdir: outdir.value}).catch(e => alert(e.message));
 
@@ -726,6 +729,7 @@ $("#url").focus();
 
 # --------------------------------------------------------------------------- #
 def main() -> None:
+    k.fix_console()
     ap = argparse.ArgumentParser(description="Kick İndirici arayüzü")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true", help="Tarayıcıyı otomatik açma")

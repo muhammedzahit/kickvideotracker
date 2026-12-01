@@ -5,6 +5,7 @@ Gereksinimler: Python 3.8+, ffmpeg (PATH'te). Ek Python paketi gerekmez.
 
 Örnekler:
   kick_dl.py https://kick.com/kanal/videos/<uuid>
+  kick_dl.py "https://.../master.m3u8"              # tarayıcıdan kopyalanan oynatma adresi
   kick_dl.py https://kick.com/kanal/clips/clip_XXXX
   kick_dl.py https://kick.com/kanal?clip=clip_XXXX
   kick_dl.py https://kick.com/kanal                 # canlıysa kaydeder (Ctrl+C ile durdur)
@@ -17,6 +18,7 @@ Gereksinimler: Python 3.8+, ffmpeg (PATH'te). Ek Python paketi gerekmez.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -34,6 +36,7 @@ from dataclasses import dataclass
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
 API = "https://kick.com/api"
+IS_WIN = os.name == "nt"
 
 UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 CLIP_RE = r"clip_[0-9A-Za-z]+"
@@ -42,6 +45,14 @@ CLIP_RE = r"clip_[0-9A-Za-z]+"
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
+class HTTPFail(SystemExit):
+    """HTTP hatası; SystemExit olduğu için eski davranış korunur, ama .status okunabilir."""
+
+    def __init__(self, msg: str, status: int | None = None):
+        super().__init__(msg)
+        self.status = status
+
+
 def http_get(url: str, accept: str = "application/json", retries: int = 3) -> bytes:
     last = None
     for attempt in range(retries):
@@ -57,7 +68,7 @@ def http_get(url: str, accept: str = "application/json", retries: int = 3) -> by
         except urllib.error.HTTPError as e:
             last = e
             if e.code == 404:
-                raise SystemExit(f"Bulunamadı (404): {url}")
+                raise HTTPFail(f"Bulunamadı (404): {url}", 404)
             if e.code in (403, 429, 503) and attempt < retries - 1:
                 time.sleep(2 * (attempt + 1))
                 continue
@@ -69,7 +80,8 @@ def http_get(url: str, accept: str = "application/json", retries: int = 3) -> by
     if isinstance(last, urllib.error.HTTPError) and last.code == 403:
         hint = ("\nKick (Cloudflare) isteği engelledi. Birkaç dakika sonra tekrar deneyin "
                 "veya farklı bir ağdan deneyin.")
-    raise SystemExit(f"İstek başarısız: {url}\n  {last}{hint}")
+    status = last.code if isinstance(last, urllib.error.HTTPError) else None
+    raise HTTPFail(f"İstek başarısız: {url}\n  {last}{hint}", status)
 
 
 def api(path: str) -> dict | list:
@@ -104,6 +116,8 @@ class Variant:
 def resolve(target: str) -> Media:
     """URL'yi (veya çıplak uuid / clip id / kanal adını) Media nesnesine çevirir."""
     t = target.strip()
+    if re.match(r"https?://", t, re.I) and ".m3u8" in t.lower():
+        return resolve_m3u8(t)
     m = re.search(CLIP_RE, t)
     if m:
         return resolve_clip(m.group(0))
@@ -130,8 +144,22 @@ def _category(cats) -> str:
     return ""
 
 
+VOD_405_HELP = (
+    "Kick, VOD bilgisini veren eski API adresini kapattı (HTTP 405). Bu yüzden VOD sayfa "
+    "linkinden oynatma adresi şu an alınamıyor.\n"
+    "Geçici çözüm: VOD'u tarayıcıda açıp oynatın, F12 → Network (Ağ) sekmesinde filtreye "
+    "m3u8 yazın, 'master.m3u8' (ya da ilk .m3u8) satırına sağ tıklayıp Copy → Copy URL "
+    "deyin ve o adresi buraya yapıştırın."
+)
+
+
 def resolve_vod(uuid: str) -> Media:
-    d = api(f"/v1/video/{uuid}")
+    try:
+        d = api(f"/v1/video/{uuid}")
+    except HTTPFail as e:
+        if e.status == 405:
+            raise SystemExit(VOD_405_HELP) from None
+        raise
     ls = d.get("livestream") or {}
     src = d.get("source") or ls.get("source")
     if not src:
@@ -148,6 +176,31 @@ def resolve_vod(uuid: str) -> Media:
         thumbnail=_thumb(ls.get("thumbnail")),
         category=_category(ls.get("categories")),
     )
+
+
+def playlist_duration(url: str) -> float:
+    """Medya listesindeki #EXTINF sürelerini toplar (master verilirse en iyi kaliteye iner)."""
+    text = http_get(url, accept="*/*").decode("utf-8", "replace")
+    if "#EXT-X-STREAM-INF" in text:
+        vs = variants(url, text)
+        if not vs or vs[0].url == url:
+            return 0.0
+        text = http_get(vs[0].url, accept="*/*").decode("utf-8", "replace")
+    return sum(float(x) for x in re.findall(r"#EXTINF:\s*([\d.]+)", text))
+
+
+def resolve_m3u8(url: str) -> Media:
+    """Tarayıcıdan kopyalanmış doğrudan .m3u8 adresi."""
+    path = urllib.parse.urlparse(url).path
+    ident = hashlib.sha1(path.encode()).hexdigest()[:8]   # sorgu (token) değişse de aynı kalsın
+    m = re.search(r"/(20\d\d)/(\d\d)/(\d\d)/", path)  # IVS kayıt yolları tarih içerir
+    date = "-".join(m.groups()) if m else time.strftime("%Y-%m-%d")
+    try:
+        duration = playlist_duration(url)
+    except SystemExit:
+        duration = 0.0
+    return Media(kind="vod", channel="kick", title=f"VOD {ident}", date=date,
+                 m3u8=url, duration=duration, ident=ident)
 
 
 def resolve_clip(clip_id: str) -> Media:
@@ -190,8 +243,9 @@ def resolve_live(channel: str) -> Media:
 # --------------------------------------------------------------------------- #
 # HLS
 # --------------------------------------------------------------------------- #
-def variants(master_url: str) -> list[Variant]:
-    text = http_get(master_url, accept="*/*").decode("utf-8", "replace")
+def variants(master_url: str, text: str | None = None) -> list[Variant]:
+    if text is None:
+        text = http_get(master_url, accept="*/*").decode("utf-8", "replace")
     if "#EXT-X-STREAM-INF" not in text:
         # Zaten tek kaliteli medya listesi (klipler böyle)
         return [Variant("source", master_url, 0, 0, 0)]
@@ -246,6 +300,14 @@ def pick(vs: list[Variant], quality: str) -> Variant:
 # --------------------------------------------------------------------------- #
 # Yardımcılar
 # --------------------------------------------------------------------------- #
+def ffmpeg_hint() -> str:
+    if IS_WIN:
+        return "winget install Gyan.FFmpeg  (kurduktan sonra terminali kapatıp yeniden açın)"
+    if sys.platform == "darwin":
+        return "brew install ffmpeg"
+    return "sudo dnf install ffmpeg  (veya sudo apt install ffmpeg)"
+
+
 def parse_time(s: str | None) -> float | None:
     if not s:
         return None
@@ -299,7 +361,7 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
     cancel: threading.Event; set edilince indirme durur (canlı yayında kayıt kapatılır).
     on_start(path, variant_name): dosya yolu belli olunca çağrılır."""
     if not shutil.which("ffmpeg"):
-        raise SystemExit("ffmpeg bulunamadı. Kurun: sudo dnf install ffmpeg  (veya apt/brew)")
+        raise SystemExit(f"ffmpeg bulunamadı. Kurun: {ffmpeg_hint()}")
 
     v = pick(variants(media.m3u8), quality)
     live = media.kind == "live"
@@ -321,9 +383,11 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
     print(f"→ {media.kind.upper()} | {media.channel} | {media.title[:70]}")
     print(f"  Kalite: {v.name}  →  {path}")
 
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-           "-user_agent", UA, "-headers", "Referer: https://kick.com/\r\n",
-           "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "10"]
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    if not IS_WIN:
+        cmd += ["-nostdin"]          # Windows'ta stdin'den "q" ile durduracağız
+    cmd += ["-user_agent", UA, "-headers", "Referer: https://kick.com/\r\n",
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "10"]
     if start:
         cmd += ["-ss", str(start)]
     cmd += ["-i", v.url]
@@ -339,19 +403,36 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
     part = f"{root}.part{dot_ext}"          # ffmpeg formatı uzantıdan anlasın
     cmd += ["-progress", "pipe:1", "-nostats", "-y", part]
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, bufsize=1)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if IS_WIN else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace", bufsize=1)
+    # stderr'i ayrı okuyalım; dolarsa ffmpeg takılır
+    err_buf: list[str] = []
+    err_thread = threading.Thread(target=lambda: err_buf.append(proc.stderr.read()),
+                                  daemon=True)
+    err_thread.start()
     interrupted = False
     done = 0.0
     speed = ""
 
     def stop_ffmpeg() -> None:
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGINT)   # ffmpeg dosyayı düzgün kapatsın
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        if proc.poll() is not None:
+            return
+        try:
+            if IS_WIN:
+                # Windows'ta Popen.send_signal(SIGINT) desteklenmez (ValueError).
+                # ffmpeg'e "q" göndermek dosyayı düzgün kapatır.
+                proc.stdin.write("q")
+                proc.stdin.flush()
+            else:
+                proc.send_signal(signal.SIGINT)   # ffmpeg dosyayı düzgün kapatsın
+        except (OSError, ValueError):
+            pass
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
     if cancel is not None:
         def watch() -> None:
@@ -384,7 +465,8 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
     if not on_progress:
         print()
 
-    err = proc.stderr.read() if proc.stderr else ""
+    err_thread.join(timeout=5)
+    err = "".join(err_buf)
     if interrupted and not live:
         if os.path.exists(part):
             os.remove(part)
@@ -442,7 +524,16 @@ def list_clips(channel: str, limit: int) -> None:
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
+def fix_console() -> None:
+    for st in (sys.stdout, sys.stderr):
+        try:
+            st.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
 def main() -> None:
+    fix_console()
     p = argparse.ArgumentParser(
         prog="kick_dl",
         description="Kick.com VOD / klip / canlı yayın indirici",
