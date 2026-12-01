@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""kick_dl — Kick.com VOD, klip ve canlı yayın indirici.
+
+Gereksinimler: Python 3.8+, ffmpeg (PATH'te). Ek Python paketi gerekmez.
+
+Örnekler:
+  kick_dl.py https://kick.com/kanal/videos/<uuid>
+  kick_dl.py https://kick.com/kanal/clips/clip_XXXX
+  kick_dl.py https://kick.com/kanal?clip=clip_XXXX
+  kick_dl.py https://kick.com/kanal                 # canlıysa kaydeder (Ctrl+C ile durdur)
+  kick_dl.py URL -q 720p60 -o ~/Videolar
+  kick_dl.py URL --start 1:00:00 --end 1:15:30      # sadece bir bölüm
+  kick_dl.py URL -F                                 # kaliteleri listele
+  kick_dl.py --list kanal                           # kanalın VOD'larını listele
+  kick_dl.py --clips kanal                          # kanalın kliplerini listele
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+
+UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
+API = "https://kick.com/api"
+
+UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+CLIP_RE = r"clip_[0-9A-Za-z]+"
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+def http_get(url: str, accept: str = "application/json", retries: int = 3) -> bytes:
+    last = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA,
+            "Accept": accept,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://kick.com/",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code == 404:
+                raise SystemExit(f"Bulunamadı (404): {url}")
+            if e.code in (403, 429, 503) and attempt < retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            break
+        except urllib.error.URLError as e:
+            last = e
+            time.sleep(2 * (attempt + 1))
+    hint = ""
+    if isinstance(last, urllib.error.HTTPError) and last.code == 403:
+        hint = ("\nKick (Cloudflare) isteği engelledi. Birkaç dakika sonra tekrar deneyin "
+                "veya farklı bir ağdan deneyin.")
+    raise SystemExit(f"İstek başarısız: {url}\n  {last}{hint}")
+
+
+def api(path: str) -> dict | list:
+    return json.loads(http_get(f"{API}{path}"))
+
+
+# --------------------------------------------------------------------------- #
+# Model
+# --------------------------------------------------------------------------- #
+@dataclass
+class Media:
+    kind: str            # "vod" | "clip" | "live"
+    channel: str
+    title: str
+    date: str            # YYYY-MM-DD
+    m3u8: str
+    duration: float      # saniye; canlı için 0
+    ident: str
+    thumbnail: str = ""
+    category: str = ""
+
+
+@dataclass
+class Variant:
+    name: str
+    url: str
+    height: int
+    fps: float
+    bandwidth: int
+
+
+def resolve(target: str) -> Media:
+    """URL'yi (veya çıplak uuid / clip id / kanal adını) Media nesnesine çevirir."""
+    t = target.strip()
+    m = re.search(CLIP_RE, t)
+    if m:
+        return resolve_clip(m.group(0))
+    m = re.search(UUID_RE, t)
+    if m:
+        return resolve_vod(m.group(0))
+
+    u = urllib.parse.urlparse(t if "://" in t else f"https://kick.com/{t}")
+    parts = [p for p in u.path.split("/") if p]
+    if not parts:
+        raise SystemExit(f"Tanınmayan adres: {target}")
+    return resolve_live(parts[0])
+
+
+def _thumb(t) -> str:
+    if isinstance(t, dict):
+        return t.get("src") or t.get("url") or ""
+    return t or ""
+
+
+def _category(cats) -> str:
+    if isinstance(cats, list) and cats:
+        return cats[0].get("name") or ""
+    return ""
+
+
+def resolve_vod(uuid: str) -> Media:
+    d = api(f"/v1/video/{uuid}")
+    ls = d.get("livestream") or {}
+    src = d.get("source") or ls.get("source")
+    if not src:
+        raise SystemExit("Bu VOD için oynatma adresi bulunamadı (özel/silinmiş olabilir).")
+    ch = (ls.get("channel") or {}).get("slug") or "kick"
+    return Media(
+        kind="vod",
+        channel=ch,
+        title=ls.get("session_title") or uuid,
+        date=(ls.get("start_time") or d.get("created_at") or "")[:10],
+        m3u8=src,
+        duration=(ls.get("duration") or 0) / 1000.0,
+        ident=uuid,
+        thumbnail=_thumb(ls.get("thumbnail")),
+        category=_category(ls.get("categories")),
+    )
+
+
+def resolve_clip(clip_id: str) -> Media:
+    c = api(f"/v2/clips/{clip_id}").get("clip") or {}
+    src = c.get("video_url") or c.get("clip_url")
+    if not src:
+        raise SystemExit("Klip bulunamadı.")
+    ch = (c.get("channel") or {}).get("slug") or str(c.get("channel_id", "kick"))
+    return Media(
+        kind="clip",
+        channel=ch,
+        title=c.get("title") or clip_id,
+        date=(c.get("created_at") or "")[:10],
+        m3u8=src,
+        duration=float(c.get("duration") or 0),
+        ident=clip_id,
+        thumbnail=c.get("thumbnail_url") or "",
+        category=(c.get("category") or {}).get("name") or "",
+    )
+
+
+def resolve_live(channel: str) -> Media:
+    d = api(f"/v2/channels/{channel}")
+    ls = d.get("livestream")
+    if not ls or not ls.get("is_live") or not d.get("playback_url"):
+        raise SystemExit(f"'{channel}' şu anda canlı değil. VOD'lar için: --list {channel}")
+    return Media(
+        kind="live",
+        channel=d.get("slug") or channel,
+        title=ls.get("session_title") or "canli",
+        date=time.strftime("%Y-%m-%d_%H%M"),
+        m3u8=d["playback_url"],
+        duration=0,
+        ident=channel,
+        thumbnail=_thumb(ls.get("thumbnail")),
+        category=_category(ls.get("categories")),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# HLS
+# --------------------------------------------------------------------------- #
+def variants(master_url: str) -> list[Variant]:
+    text = http_get(master_url, accept="*/*").decode("utf-8", "replace")
+    if "#EXT-X-STREAM-INF" not in text:
+        # Zaten tek kaliteli medya listesi (klipler böyle)
+        return [Variant("source", master_url, 0, 0, 0)]
+    out: list[Variant] = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF"):
+            continue
+        attrs = dict(re.findall(r'([A-Z\-]+)=("[^"]*"|[^,]*)', line))
+        attrs = {k: v.strip('"') for k, v in attrs.items()}
+        uri = next((l for l in lines[i + 1:] if l and not l.startswith("#")), None)
+        if not uri:
+            continue
+        res = attrs.get("RESOLUTION", "0x0")
+        h = int(res.split("x")[-1]) if "x" in res else 0
+        fps = float(attrs.get("FRAME-RATE", 0) or 0)
+        name = attrs.get("VIDEO") or ""
+        if not name or name == "chunked":     # canlı yayında kaynak kalite "chunked" diye gelir
+            name = f"{h}p{round(fps) if fps > 30 else ''}" if h else "audio"
+        out.append(Variant(name, urllib.parse.urljoin(master_url, uri), h,
+                           fps, int(attrs.get("BANDWIDTH", 0) or 0)))
+    out.sort(key=lambda v: (v.height, v.fps, v.bandwidth), reverse=True)
+    return out
+
+
+def pick(vs: list[Variant], quality: str) -> Variant:
+    q = quality.lower()
+    if len(vs) == 1:          # tek kalite (klipler): ne istenirse istensin onu al
+        return vs[0]
+    if q == "best":
+        return vs[0]
+    if q == "worst":
+        return vs[-1]
+    for v in vs:
+        if v.name.lower() == q:
+            return v
+    # "720" / "720p" gibi gevşek eşleşme: o yükseklikteki en iyi
+    m = re.match(r"(\d+)", q)
+    if m:
+        h = int(m.group(1))
+        same = [v for v in vs if v.height == h]
+        if same:
+            return same[0]
+        lower = [v for v in vs if 0 < v.height <= h]
+        if lower:
+            print(f"! {quality} yok, {lower[0].name} seçildi.", file=sys.stderr)
+            return lower[0]
+    names = ", ".join(v.name for v in vs)
+    raise SystemExit(f"Kalite '{quality}' bulunamadı. Mevcut: {names}")
+
+
+# --------------------------------------------------------------------------- #
+# Yardımcılar
+# --------------------------------------------------------------------------- #
+def parse_time(s: str | None) -> float | None:
+    if not s:
+        return None
+    parts = [float(p) for p in s.split(":")]
+    sec = 0.0
+    for p in parts:
+        sec = sec * 60 + p
+    return sec
+
+
+def fmt_time(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 3600:d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
+def safe_name(s: str, limit: int = 120) -> str:
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", s)
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    return s[:limit].rstrip(" .") or "video"
+
+
+def output_path(media: Media, out: str | None, ext: str) -> str:
+    base = safe_name(f"{media.channel} - {media.date} - {media.title}")
+    if out and (out.endswith(os.sep) or os.path.isdir(out)):
+        os.makedirs(out, exist_ok=True)
+        path = os.path.join(out, f"{base}.{ext}")
+    elif out:
+        path = out if os.path.splitext(out)[1] else f"{out}.{ext}"
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    else:
+        path = f"{base}.{ext}"
+    return os.path.expanduser(path)
+
+
+def progress_bar(done: float, total: float, speed: str, width: int = 30) -> str:
+    if total > 0:
+        frac = min(done / total, 1.0)
+        fill = int(frac * width)
+        return (f"\r[{'#' * fill}{'.' * (width - fill)}] {frac * 100:5.1f}% "
+                f"{fmt_time(done)}/{fmt_time(total)} {speed:>8}")
+    return f"\r● kaydediliyor {fmt_time(done)} {speed:>8}"
+
+
+# --------------------------------------------------------------------------- #
+# İndirme
+# --------------------------------------------------------------------------- #
+def download(media: Media, quality: str, out: str | None, start: float | None,
+             end: float | None, overwrite: bool, audio_only: bool,
+             on_progress=None, cancel=None, on_start=None) -> str:
+    """on_progress(done_sec, total_sec, speed): ilerleme bildirimi (yoksa terminale çizer).
+    cancel: threading.Event; set edilince indirme durur (canlı yayında kayıt kapatılır).
+    on_start(path, variant_name): dosya yolu belli olunca çağrılır."""
+    if not shutil.which("ffmpeg"):
+        raise SystemExit("ffmpeg bulunamadı. Kurun: sudo dnf install ffmpeg  (veya apt/brew)")
+
+    v = pick(variants(media.m3u8), quality)
+    live = media.kind == "live"
+    ext = "m4a" if audio_only else ("ts" if live else "mp4")
+    path = output_path(media, out, ext)
+    if on_start:
+        on_start(path, v.name)
+
+    if os.path.exists(path) and not overwrite:
+        print(f"✓ Zaten var, atlanıyor: {path}  (üzerine yazmak için --overwrite)")
+        return path
+
+    total = media.duration
+    if start is not None or end is not None:
+        s = start or 0.0
+        e = end if end is not None else total
+        total = max(e - s, 0) if e else 0
+
+    print(f"→ {media.kind.upper()} | {media.channel} | {media.title[:70]}")
+    print(f"  Kalite: {v.name}  →  {path}")
+
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+           "-user_agent", UA, "-headers", "Referer: https://kick.com/\r\n",
+           "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "10"]
+    if start:
+        cmd += ["-ss", str(start)]
+    cmd += ["-i", v.url]
+    if end is not None:
+        cmd += ["-t", str(end - (start or 0))]
+    if audio_only:
+        cmd += ["-vn", "-c:a", "copy"]
+    else:
+        cmd += ["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy"]
+    if not live:
+        cmd += ["-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"]
+    root, dot_ext = os.path.splitext(path)
+    part = f"{root}.part{dot_ext}"          # ffmpeg formatı uzantıdan anlasın
+    cmd += ["-progress", "pipe:1", "-nostats", "-y", part]
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, bufsize=1)
+    interrupted = False
+    done = 0.0
+    speed = ""
+
+    def stop_ffmpeg() -> None:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)   # ffmpeg dosyayı düzgün kapatsın
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    if cancel is not None:
+        def watch() -> None:
+            while proc.poll() is None:
+                if cancel.wait(0.5):
+                    stop_ffmpeg()
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+
+    try:
+        assert proc.stdout
+        for line in proc.stdout:
+            k, _, val = line.strip().partition("=")
+            if k == "out_time_us" and val.isdigit():
+                done = int(val) / 1e6
+            elif k == "speed":
+                speed = val
+            elif k == "progress":
+                if on_progress:
+                    on_progress(done, total, speed)
+                else:
+                    sys.stdout.write(progress_bar(done, total, speed))
+                    sys.stdout.flush()
+        proc.wait()
+    except KeyboardInterrupt:
+        interrupted = True
+        stop_ffmpeg()
+    if cancel is not None and cancel.is_set():
+        interrupted = True
+    if not on_progress:
+        print()
+
+    err = proc.stderr.read() if proc.stderr else ""
+    if interrupted and not live:
+        if os.path.exists(part):
+            os.remove(part)
+        raise SystemExit("İptal edildi.")
+    if proc.returncode != 0 and not (interrupted and live):
+        raise SystemExit(f"✗ ffmpeg hata verdi ({proc.returncode}):\n{err.strip()[-1500:]}")
+
+    if os.path.exists(part):
+        os.replace(part, path)
+    size = os.path.getsize(path) / 1024 / 1024 if os.path.exists(path) else 0
+    print(f"✓ Bitti: {path}  ({size:.1f} MB)")
+    if live:
+        print("  İpucu: MP4'e çevirmek için:  ffmpeg -i "
+              f"\"{path}\" -c copy \"{os.path.splitext(path)[0]}.mp4\"")
+    return path
+
+
+# --------------------------------------------------------------------------- #
+# Listeleme
+# --------------------------------------------------------------------------- #
+def list_vods(channel: str) -> None:
+    vids = api(f"/v2/channels/{channel}/videos")
+    if not vids:
+        print("VOD yok.")
+        return
+    for v in vids:
+        vid = v.get("video") or {}
+        uuid = vid.get("uuid")
+        if not uuid:
+            continue
+        dur = fmt_time((v.get("duration") or 0) / 1000)
+        live = " [CANLI]" if v.get("is_live") else ""
+        print(f"{(v.get('start_time') or '')[:16]}  {dur:>8}{live}  "
+              f"{safe_name(v.get('session_title') or '', 60)}")
+        print(f"    https://kick.com/{channel}/videos/{uuid}")
+
+
+def list_clips(channel: str, limit: int) -> None:
+    cursor, n = None, 0
+    while n < limit:
+        q = "?sort=view&time=all" + (f"&cursor={cursor}" if cursor else "")
+        d = api(f"/v2/channels/{channel}/clips{q}")
+        for c in d.get("clips") or []:
+            print(f"{(c.get('created_at') or '')[:10]}  {c.get('duration', 0):>3}s  "
+                  f"{c.get('views', 0):>8} izlenme  {safe_name(c.get('title') or '', 50)}")
+            print(f"    https://kick.com/{channel}/clips/{c['id']}")
+            n += 1
+            if n >= limit:
+                return
+        cursor = d.get("nextCursor")
+        if not cursor:
+            return
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def main() -> None:
+    p = argparse.ArgumentParser(
+        prog="kick_dl",
+        description="Kick.com VOD / klip / canlı yayın indirici",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__.split("Örnekler:", 1)[1] if __doc__ else None,
+    )
+    p.add_argument("urls", nargs="*", help="Video, klip veya kanal adresi")
+    p.add_argument("-q", "--quality", default="best",
+                   help="best, worst, 1080p60, 720p60, 480p, 360p, 160p… (vars: best)")
+    p.add_argument("-o", "--output", help="Çıktı klasörü (sonu / ile) veya dosya adı")
+    p.add_argument("-F", "--list-formats", action="store_true", help="Kaliteleri listele")
+    p.add_argument("--start", help="Başlangıç zamanı (ör. 1:23:45)")
+    p.add_argument("--end", help="Bitiş zamanı (ör. 1:30:00)")
+    p.add_argument("--audio-only", action="store_true", help="Sadece ses (.m4a)")
+    p.add_argument("--overwrite", action="store_true", help="Var olan dosyanın üzerine yaz")
+    p.add_argument("--list", metavar="KANAL", help="Kanalın VOD'larını listele")
+    p.add_argument("--clips", metavar="KANAL", help="Kanalın kliplerini listele")
+    p.add_argument("--limit", type=int, default=20, help="--clips için en fazla kaç tane")
+    a = p.parse_args()
+
+    if a.list:
+        list_vods(a.list)
+    if a.clips:
+        list_clips(a.clips, a.limit)
+    if not a.urls:
+        if not (a.list or a.clips):
+            p.print_help()
+        return
+
+    start, end = parse_time(a.start), parse_time(a.end)
+    if start is not None and end is not None and end <= start:
+        raise SystemExit("--end, --start'tan büyük olmalı.")
+
+    failed = 0
+    for url in a.urls:
+        try:
+            media = resolve(url)
+            if a.list_formats:
+                print(f"{media.channel} — {media.title[:70]}")
+                for v in variants(media.m3u8):
+                    res = f"{v.height}p" if v.height else "-"
+                    print(f"  {v.name:<10} {res:>6} {v.fps:>5.0f}fps "
+                          f"{v.bandwidth / 1e6:6.2f} Mbps")
+                continue
+            download(media, a.quality, a.output, start, end, a.overwrite, a.audio_only)
+        except SystemExit as e:
+            if len(a.urls) == 1:
+                raise
+            print(f"✗ {url}: {e}", file=sys.stderr)
+            failed += 1
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nİptal edildi.")
+        sys.exit(130)
