@@ -103,8 +103,8 @@ def run_job(job: Job) -> None:
         def on_start(path: str, vname: str) -> None:
             job.path, job.quality = path, vname
 
-        def on_progress(done: float, total: float, speed: str) -> None:
-            job.done, job.total = done, total
+        def on_progress(done: float, total: float, speed: str, size: int = 0) -> None:
+            job.done, job.total, job.size = done, total, size
             job.speed = "" if speed in ("N/A", "0x") else speed
 
         o = job.opts
@@ -675,8 +675,9 @@ function renderJob(j) {
   else bar.firstChild.style.width = (j.status === "done" ? 100 : pct) + "%";
 
   let left, right = "";
-  if (j.status === "downloading") { left = j.total ? `${pct.toFixed(1)}% · ${fmtTime(j.done)} / ${fmtTime(j.total)}` : fmtTime(j.done); right = j.speed; }
-  else if (j.status === "recording") { left = el("span", {}, el("span",{class:"dot"}), "Kaydediliyor · " + fmtTime(j.done)); }
+  const sizeSpeed = [j.size ? fmtSize(j.size) : "", j.speed].filter(Boolean).join(" · ");
+  if (j.status === "downloading") { left = j.total ? `${pct.toFixed(1)}% · ${fmtTime(j.done)} / ${fmtTime(j.total)}` : fmtTime(j.done); right = sizeSpeed; }
+  else if (j.status === "recording") { left = el("span", {}, el("span",{class:"dot"}), "Kaydediliyor · " + fmtTime(j.done)); right = sizeSpeed; }
   else if (j.status === "done") { left = "Tamamlandı"; right = fmtSize(j.size); }
   else left = STATUS[j.status];
 

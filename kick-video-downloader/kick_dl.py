@@ -18,6 +18,7 @@ Gereksinimler: Python 3.8+, ffmpeg (PATH'te). Ek Python paketi gerekmez.
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
 import os
@@ -187,6 +188,39 @@ def playlist_duration(url: str) -> float:
             return 0.0
         text = http_get(vs[0].url, accept="*/*").decode("utf-8", "replace")
     return sum(float(x) for x in re.findall(r"#EXTINF:\s*([\d.]+)", text))
+
+
+def media_segments(url: str) -> list[float]:
+    """Medya listesindeki parçaların süreleri (master liste verilirse boş döner)."""
+    text = http_get(url, accept="*/*").decode("utf-8", "replace")
+    if "#EXT-X-STREAM-INF" in text:
+        return []
+    return [float(x) for x in re.findall(r"#EXTINF:\s*([\d.]+)", text)]
+
+
+class SegmentProgress:
+    """ffmpeg'in her parça için yazdığı "Opening '…' for reading" satırlarını sayar.
+
+    ffmpeg'in kendi zaman bilgisi (out_time) reklam eklenmiş / zaman damgası atlayan
+    akışlarda takılabiliyor; parça sayısı ise her durumda ilerler.
+    """
+    OPEN_RE = re.compile(r"Opening '([^']+)' for reading")
+
+    def __init__(self, durations: list[float]):
+        self.starts = [0.0]
+        for d in durations:
+            self.starts.append(self.starts[-1] + d)
+        self.opened = 0
+
+    def feed(self, line: str) -> None:
+        m = self.OPEN_RE.search(line)
+        if m and not urllib.parse.urlparse(m.group(1)).path.lower().endswith(".m3u8"):
+            self.opened += 1
+
+    def done(self) -> float | None:
+        if not self.opened or len(self.starts) < 2:
+            return None
+        return self.starts[min(self.opened - 1, len(self.starts) - 2)]
 
 
 def resolve_m3u8(url: str) -> Media:
@@ -377,13 +411,18 @@ def output_path(media: Media, out: str | None, ext: str) -> str:
     return os.path.expanduser(path)
 
 
-def progress_bar(done: float, total: float, speed: str, width: int = 30) -> str:
+def fmt_size(n: int) -> str:
+    return f"{n / 1073741824:.2f} GB" if n >= 1073741824 else f"{n / 1048576:.1f} MB"
+
+
+def progress_bar(done: float, total: float, speed: str, size: int = 0, width: int = 30) -> str:
+    sz = fmt_size(size) if size else ""
     if total > 0:
         frac = min(done / total, 1.0)
         fill = int(frac * width)
         return (f"\r[{'#' * fill}{'.' * (width - fill)}] {frac * 100:5.1f}% "
-                f"{fmt_time(done)}/{fmt_time(total)} {speed:>8}")
-    return f"\r● kaydediliyor {fmt_time(done)} {speed:>8}"
+                f"{fmt_time(done)}/{fmt_time(total)} {sz:>9} {speed:>8}")
+    return f"\r● {fmt_time(done)} {sz:>9} {speed:>8}"
 
 
 # --------------------------------------------------------------------------- #
@@ -392,7 +431,8 @@ def progress_bar(done: float, total: float, speed: str, width: int = 30) -> str:
 def download(media: Media, quality: str, out: str | None, start: float | None,
              end: float | None, overwrite: bool, audio_only: bool,
              on_progress=None, cancel=None, on_start=None) -> str:
-    """on_progress(done_sec, total_sec, speed): ilerleme bildirimi (yoksa terminale çizer).
+    """on_progress(done_sec, total_sec, speed, size_bytes): ilerleme bildirimi
+    (verilmezse terminale çizer).
     cancel: threading.Event; set edilince indirme durur (canlı yayında kayıt kapatılır).
     on_start(path, variant_name): dosya yolu belli olunca çağrılır."""
     if not shutil.which("ffmpeg"):
@@ -409,16 +449,28 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
         print(f"✓ Zaten var, atlanıyor: {path}  (üzerine yazmak için --overwrite)")
         return path
 
-    total = media.duration
+    # Seçilen kalitenin parça listesi: hem toplam süre hem parça sayarak ilerleme için
+    seg_durs: list[float] = []
+    if not live and ".m3u8" in urllib.parse.urlparse(v.url).path.lower():
+        try:
+            seg_durs = media_segments(v.url)
+        except SystemExit:
+            seg_durs = []
+    full = media.duration or sum(seg_durs)
+    total = full
     if start is not None or end is not None:
         s = start or 0.0
-        e = end if end is not None else total
+        e = end if end is not None else full
         total = max(e - s, 0) if e else 0
+    # -ss ile ortadan başlanınca hangi parçadan başladığını bilemeyiz; o durumda sayma
+    seg = SegmentProgress(seg_durs) if seg_durs and not start else None
 
     print(f"→ {media.kind.upper()} | {media.channel} | {media.title[:70]}")
     print(f"  Kalite: {v.name}  →  {path}")
 
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    # "info" seviyesi: ffmpeg her parçayı açarken log yazsın (ilerleme için).
+    # "level+" her satıra [error]/[info] etiketi ekler; hataları buradan ayıklıyoruz.
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "level+info"]
     if not IS_WIN:
         cmd += ["-nostdin"]          # Windows'ta stdin'den "q" ile durduracağız
     cmd += ["-user_agent", UA, "-headers", "Referer: https://kick.com/\r\n",
@@ -443,14 +495,26 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if IS_WIN else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace", bufsize=1)
-    # stderr'i ayrı okuyalım; dolarsa ffmpeg takılır
-    err_buf: list[str] = []
-    err_thread = threading.Thread(target=lambda: err_buf.append(proc.stderr.read()),
-                                  daemon=True)
+    # stderr'i ayrı okuyalım (dolarsa ffmpeg takılır): parçaları say, hataları topla
+    err_lines: list[str] = []
+    tail: collections.deque[str] = collections.deque(maxlen=20)
+
+    def read_stderr() -> None:
+        assert proc.stderr
+        for line in proc.stderr:
+            if seg:
+                seg.feed(line)
+            tail.append(line.rstrip())
+            if re.search(r"\[(error|fatal|panic)\] ", line):
+                err_lines.append(re.sub(r"\[(error|fatal|panic)\] ", "", line.rstrip()))
+
+    err_thread = threading.Thread(target=read_stderr, daemon=True)
     err_thread.start()
     interrupted = False
+    time_done = 0.0
     done = 0.0
     speed = ""
+    size = 0
 
     def stop_ffmpeg() -> None:
         if proc.poll() is not None:
@@ -484,16 +548,26 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
         for line in proc.stdout:
             k, _, val = line.strip().partition("=")
             if k == "out_time_us" and val.isdigit():
-                done = int(val) / 1e6
+                time_done = int(val) / 1e6
+            elif k == "total_size" and val.isdigit():
+                size = int(val)
             elif k == "speed":
                 speed = val
             elif k == "progress":
+                seg_done = seg.done() if seg else None
+                done = seg_done if seg_done is not None else time_done
                 if on_progress:
-                    on_progress(done, total, speed)
+                    on_progress(done, total, speed, size)
                 else:
-                    sys.stdout.write(progress_bar(done, total, speed))
+                    sys.stdout.write(progress_bar(done, total, speed, size))
                     sys.stdout.flush()
         proc.wait()
+        if proc.returncode == 0 and total and not live and not (cancel and cancel.is_set()):
+            # parça sayımı son parçanın başında kalır; bitince %100 göster
+            if on_progress:
+                on_progress(total, total, speed, size)
+            else:
+                sys.stdout.write(progress_bar(total, total, speed, size))
     except KeyboardInterrupt:
         interrupted = True
         stop_ffmpeg()
@@ -503,7 +577,7 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
         print()
 
     err_thread.join(timeout=5)
-    err = "".join(err_buf)
+    err = "\n".join(err_lines[-15:]) or "\n".join(tail)
     if interrupted and not live:
         if os.path.exists(part):
             os.remove(part)
