@@ -34,6 +34,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
+__version__ = "1.3"
+
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
 API = "https://kick.com/api"
@@ -421,8 +423,8 @@ def progress_bar(done: float, total: float, speed: str, size: int = 0, width: in
         frac = min(done / total, 1.0)
         fill = int(frac * width)
         return (f"\r[{'#' * fill}{'.' * (width - fill)}] {frac * 100:5.1f}% "
-                f"{fmt_time(done)}/{fmt_time(total)} {sz:>9} {speed:>8}")
-    return f"\r● {fmt_time(done)} {sz:>9} {speed:>8}"
+                f"{fmt_time(done)}/{fmt_time(total)} {sz:>9} {speed:>10}")
+    return f"\r● {fmt_time(done)} {sz:>9} {speed:>10}"
 
 
 # --------------------------------------------------------------------------- #
@@ -511,10 +513,42 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
     err_thread = threading.Thread(target=read_stderr, daemon=True)
     err_thread.start()
     interrupted = False
-    time_done = 0.0
-    done = 0.0
-    speed = ""
-    size = 0
+    # İlerleme: ffmpeg'in -progress çıktısı gelmese bile çalışsın diye boyutu diskteki
+    # yarım dosyadan, hızı boyut artışından, konumu sayılan parçalardan hesaplıyoruz.
+    st = {"time": 0.0, "size": 0, "rate": 0.0, "sample": (time.time(), 0), "stop": False}
+    lock = threading.Lock()
+
+    def report(final: bool = False) -> None:
+        with lock:
+            if st["stop"]:
+                return
+            try:
+                disk = os.path.getsize(part)
+            except OSError:
+                disk = 0
+            size = max(st["size"], disk)
+            now = time.time()
+            t0, s0 = st["sample"]
+            if now - t0 >= 1.0:
+                st["rate"] = max(0.0, (size - s0) / (now - t0))
+                st["sample"] = (now, size)
+            seg_done = seg.done() if seg else None
+            done = seg_done if seg_done is not None else st["time"]
+            if final:
+                done, st["stop"] = total, True
+            speed = f"{st['rate'] / 1048576:.1f} MB/s" if st["rate"] else ""
+            if on_progress:
+                on_progress(done, total, speed, size)
+            else:
+                sys.stdout.write(progress_bar(done, total, speed, size))
+                sys.stdout.flush()
+
+    def ticker() -> None:
+        while proc.poll() is None:
+            report()
+            time.sleep(1)
+
+    threading.Thread(target=ticker, daemon=True).start()
 
     def stop_ffmpeg() -> None:
         if proc.poll() is not None:
@@ -548,26 +582,14 @@ def download(media: Media, quality: str, out: str | None, start: float | None,
         for line in proc.stdout:
             k, _, val = line.strip().partition("=")
             if k == "out_time_us" and val.isdigit():
-                time_done = int(val) / 1e6
+                st["time"] = int(val) / 1e6
             elif k == "total_size" and val.isdigit():
-                size = int(val)
-            elif k == "speed":
-                speed = val
+                st["size"] = int(val)
             elif k == "progress":
-                seg_done = seg.done() if seg else None
-                done = seg_done if seg_done is not None else time_done
-                if on_progress:
-                    on_progress(done, total, speed, size)
-                else:
-                    sys.stdout.write(progress_bar(done, total, speed, size))
-                    sys.stdout.flush()
+                report()
         proc.wait()
         if proc.returncode == 0 and total and not live and not (cancel and cancel.is_set()):
-            # parça sayımı son parçanın başında kalır; bitince %100 göster
-            if on_progress:
-                on_progress(total, total, speed, size)
-            else:
-                sys.stdout.write(progress_bar(total, total, speed, size))
+            report(final=True)     # parça sayımı son parçanın başında kalır; bitince %100
     except KeyboardInterrupt:
         interrupted = True
         stop_ffmpeg()

@@ -105,7 +105,7 @@ def run_job(job: Job) -> None:
 
         def on_progress(done: float, total: float, speed: str, size: int = 0) -> None:
             job.done, job.total, job.size = done, total, size
-            job.speed = "" if speed in ("N/A", "0x") else speed
+            job.speed = speed
 
         o = job.opts
         path = k.download(job.media, o.get("quality") or "best", o["outdir"] + os.sep,
@@ -290,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             return self._send(403, b"forbidden", "text/plain")
         if self.path in ("/", "/index.html"):
-            html = PAGE.replace("__TOKEN__", TOKEN).encode()
+            html = PAGE.replace("__TOKEN__", TOKEN).replace("__VERSION__", k.__version__).encode()
             return self._send(200, html, "text/html; charset=utf-8")
         self._send(404, b"not found", "text/plain")
 
@@ -338,6 +338,7 @@ a{color:inherit}
 @media (max-width:960px){.app{grid-template-columns:1fr}}
 header{grid-column:1/-1;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;margin-right:auto}
+.ver{color:var(--muted);font-size:12px;font-weight:500}
 .logo{width:30px;height:30px;border-radius:8px;background:var(--accent);color:var(--accent-ink);
   display:grid;place-items:center;font-weight:900}
 .settings{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -424,7 +425,7 @@ aside .head b{font-size:15px}
 <body>
 <div class="app">
   <header>
-    <div class="brand"><div class="logo">K</div>Kick İndirici</div>
+    <div class="brand"><div class="logo">K</div>Kick İndirici <span class="ver">v__VERSION__</span></div>
     <div class="settings">
       <label for="outdir">Kayıt klasörü</label>
       <input type="text" id="outdir" size="34" spellcheck="false">
@@ -746,7 +747,7 @@ def main() -> None:
     if not srv:
         raise SystemExit("Boş port bulunamadı.")
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
-    print(f"Kick İndirici çalışıyor: {url}\nKapatmak için Ctrl+C")
+    print(f"Kick İndirici v{k.__version__} çalışıyor: {url}\nKapatmak için Ctrl+C")
     if not a.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
